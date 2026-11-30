@@ -364,6 +364,137 @@ def weekly_data(now):
         [(a, k, g or 0, m or 0, rv or 0, pz or 0, sc or 0, f or 0) for a, k, g, m, rv, pz, sc, f in people]
 
 
+def weekly_daily(now):
+    # Per-day numbers for the chart: the 7 calendar days ending today (today
+    # only up to now). Returns (days, devices, people): days are midnights,
+    # devices [(profile id, name, [minutes used per day])] and people
+    # [(who, [minutes granted per day])], each list leaving out anyone with
+    # nothing all week.
+    lt = time.localtime(now)
+    days = [int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday - back, 0, 0, 0, 0, 0, -1)))
+            for back in range(6, -1, -1)]
+    index = dict((time.strftime('%Y-%m-%d', time.localtime(d)), i) for i, d in enumerate(days))
+
+    def day_of(ts):
+        return index.get(time.strftime('%Y-%m-%d', time.localtime(ts)))
+
+    sa = sqlite3.connect(CONFIG['db_path'], timeout=10)
+    try:
+        rows = sa.execute(
+            "SELECT profile.id, profile.name, t.timestamp, t.normal_spent + t.reward_spent "
+            "FROM profile JOIN config_group ON config_group.profile_id = profile.id "
+            "JOIN config_group_hour_timespent t ON t.parent_id = config_group.id AND t.timestamp >= ? "
+            "WHERE profile.visible = 1 AND profile.enable_blocktime = 1 AND profile.name NOT LIKE '$%' ",
+            (days[0],)).fetchall()
+    finally:
+        sa.close()
+    devices = {}
+    for pid, name, ts, minutes in rows:
+        i = day_of(ts)
+        if i is not None and minutes:
+            devices.setdefault((pid, name), [0] * 7)[i] += minutes
+    conn = sqlite3.connect(TOKENS_DB_PATH, timeout=10)
+    try:
+        rows = conn.execute(
+            "SELECT actor, actor_kind, ts, minutes FROM activity WHERE ts >= ? AND ok = 1 "
+            "AND action IN ('grant', 'set_until') AND minutes > 0", (days[0],)).fetchall()
+    finally:
+        conn.close()
+    people = {}
+    for actor, kind, ts, minutes in rows:
+        i = day_of(ts)
+        if i is not None:
+            who = actor + (' (babysitter)' if kind == 'guest' else '')
+            people.setdefault(who, [0] * 7)[i] += minutes
+    return (days, [(pid, name, per_day) for (pid, name), per_day in devices.items()],
+            sorted(people.items()))
+
+
+def hours_text(minutes):
+    # Short hours for chart labels: "25", "4.5", "0.3".
+    hours = minutes / 60.0
+    return '%d' % round(hours) if hours >= 9.95 else ('%.1f' % hours)
+
+
+# Chart colours: devices in blues, greens and purples; the people granting
+# time in warm colours, so the two kinds of column don't get mixed up.
+DEVICE_COLOURS = ['#0a84ff', '#34c759', '#af52de', '#30b0c7', '#5856d6', '#8e8e93', '#00a37a', '#64d2ff',
+                  '#a2845e', '#bf5af2']
+PERSON_COLOURS = ['#ff9f0a', '#ff375f', '#ffcc00', '#ff6b35', '#d4a017']
+
+
+def weekly_chart_html(now, days, devices, people, ink, muted, line, soft):
+    # A column chart built from table cells (mail apps drop SVG and scripts):
+    # for each day, a column of hours used stacked by device and a narrower
+    # one of hours granted stacked by person, with the total above each.
+    height, used_w, granted_w = 150, 20, 13
+    totals = [sum(d[2][i] for d in devices) for i in range(7)]
+    granted = [sum(p[1][i] for p in people) for i in range(7)]
+    top = max(totals + granted + [60])
+    small = 'font-size:10px;line-height:12px;color:%s;white-space:nowrap;' % muted
+
+    def column(stack, total, width):
+        # stack: [(minutes, colour)] top first, in the same order as the table under the chart.
+        cells = ''.join(
+            '<tr><td width="%d" height="%d" bgcolor="%s" style="width:%dpx;height:%dpx;line-height:%dpx;'
+            'font-size:0;background:%s">&nbsp;</td></tr>' % (width, h, colour, width, h, h, colour)
+            for h, colour in [(int(round(m * height / float(top))), c) for m, c in stack]
+            if h > 0)
+        label = '<tr><td align="center" style="%s">%s</td></tr>' % (small, hours_text(total) if total else '')
+        return ('<td valign="bottom" style="padding:0 1px"><table cellpadding="0" cellspacing="0" width="%d" '
+                'style="border-collapse:collapse">%s%s</table></td>' % (width, label, cells))
+
+    cols, names = '', ''
+    for i, day in enumerate(days):
+        used = column([(d[2][i], DEVICE_COLOURS[n % len(DEVICE_COLOURS)]) for n, d in enumerate(devices)],
+                      totals[i], used_w)
+        gave = column([(p[1][i], PERSON_COLOURS[n % len(PERSON_COLOURS)]) for n, p in enumerate(people)],
+                      granted[i], granted_w)
+        cols += ('<td valign="bottom" height="%d" style="height:%dpx;padding:0 5px;border-bottom:1px solid %s">'
+                 '<table cellpadding="0" cellspacing="0"><tr>%s%s</tr></table></td>' % (
+                     height + 14, height + 14, ink, used, gave))
+        names += '<td align="center" style="padding:4px 2px 0;%s">%s</td>' % (
+            small, time.strftime('%a', time.localtime(day)) + '<br>' + str(time.localtime(day).tm_mday))
+
+    # The numbers under the chart; each name's colour swatch doubles as the
+    # chart's key.
+    cell = 'padding:5px 7px;border-bottom:1px solid %s;white-space:nowrap;font-size:13px;text-align:right;' % line
+    first = cell + 'text-align:left;'
+    swatch = ('<span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:%s">'
+              '</span>&nbsp;')
+
+    def row(name, per_day, colour=None, bold=False):
+        style = 'font-weight:600;' if bold else ''
+        return '<tr><td style="%s">%s%s</td>%s<td style="%s">%s</td></tr>' % (
+            first + style, swatch % colour if colour else '', html_escape(name),
+            ''.join('<td style="%s">%s</td>' % (cell + style, hours_text(m) if m else '&ndash;')
+                    for m in per_day),
+            cell + 'font-weight:600;', hours_text(sum(per_day)) if sum(per_day) else '&ndash;')
+
+    def section(label):
+        return ('<tr><td colspan="9" style="padding:9px 7px 4px;font-size:12px;font-weight:600;color:%s;'
+                'background:%s">%s</td></tr>' % (muted, soft, label))
+
+    heads = ''.join('<th style="%s">%s</th>' % (cell + 'color:%s;font-weight:600;' % muted,
+                                                time.strftime('%a', time.localtime(d)))
+                    for d in days)
+    body = (section('Hours used') +
+            ''.join(row(d[1], d[2], DEVICE_COLOURS[n % len(DEVICE_COLOURS)]) for n, d in enumerate(devices)) +
+            row('All devices', totals, bold=True))
+    if people:
+        body += (section('Hours granted') +
+                 ''.join(row(p[0], p[1], PERSON_COLOURS[n % len(PERSON_COLOURS)]) for n, p in enumerate(people)) +
+                 row('Everyone', granted, bold=True))
+    chart = ('<table cellpadding="0" cellspacing="0" style="border-collapse:collapse"><tr>%s</tr><tr>%s</tr>'
+             '</table>' % (cols, names))
+    keys = ('<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin-top:14px;'
+            'border:1px solid %s"><tr><th style="%s"></th>%s<th style="%s">Week</th></tr>%s</table>' % (
+                line, first, heads, cell + 'color:%s;font-weight:600;' % muted, body))
+    note = ('<p style="color:%s;font-size:12px;margin:8px 0 0">Hours per day. Wide column: time used, by device.'
+            '<br>Narrow column: reward time granted, by who granted it.<br>Today counts up to %s.</p>' % (muted, time.strftime('%I:%M %p', time.localtime(now)).lstrip('0').lower()))
+    return chart + keys + note
+
+
 def card_order(token):
     # The recipient's card order from the app (profile ids), else the most
     # recently saved one, so the email lists devices the way their app does.
@@ -414,6 +545,15 @@ def weekly_report(now, token=None):
                              (failed, 'FAILED actions')):
             if count:
                 text.append('    %s: %d' % (label, count))
+    days, devices, givers = weekly_daily(now)
+    devices.sort(key=lambda d: (order.index(d[0]) if d[0] in order else len(order), d[1]))
+    text += ['', 'EACH DAY (hours used by device, granted by person)', '-' * 50]
+    for i, day in enumerate(days):
+        used = ', '.join('%s %s' % (name, hours_text(per_day[i])) for _, name, per_day in devices if per_day[i])
+        gave = ', '.join('%s %s' % (who, hours_text(per_day[i])) for who, per_day in givers if per_day[i])
+        text.append('  %s  used: %s' % (time.strftime('%a %d', time.localtime(day)), used or 'none'))
+        if gave:
+            text.append('          granted: %s' % gave)
     text += ['', 'Manage alerts and this weekly email under Admin Access:', link or '(open the app)']
 
     # Colours from the app: its blue accent and rounded, softly shaded blocks.
@@ -484,10 +624,11 @@ def weekly_report(now, token=None):
         '<th style="%s">Per day</th></tr>%s</table>'
         '%s%s<tr><th style="%s">Who</th><th style="%s">Grants</th><th style="%s">Revokes</th>'
         '<th style="%s">Pauses</th><th style="%s">Schedules</th><th style="%s">Failed</th></tr>%s</table>'
-        '%s</td></tr></table>' % (ink, header,
+        '%s%s%s</td></tr></table>' % (ink, header,
                       h('Internet use'), table, head, head, head, head, rows_usage,
                       h('Activity', app_link('activity')), table, head, head, head, head, head, head,
-                      rows_people, button))
+                      rows_people, h('Each day'),
+                      weekly_chart_html(now, days, devices, givers, ink, muted, line, soft), button))
     return subject, '\n'.join(text), html
 
 
